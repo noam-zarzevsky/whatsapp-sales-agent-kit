@@ -9,6 +9,7 @@
 (rental-leads/src/calendar_tours.py:170) - ובלי ההפרדה היה שולח לקונה תזכורת לסיור השכרה.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -181,20 +182,64 @@ def event_body(st, start, card, product_name):
     }
 
 
+def event_id(card, start):
+    """מזהה קבוע לאירוע, לפי הליד והמועד. אותה קביעה שנעשית פעמיים (שני מופעים של המנוע,
+    או הודעה שטופלה שוב אחרי קריסה) מקבלת אותו מזהה, ו-Google דוחה את השנייה במקום
+    ליצור אירוע כפול. base32hex באותיות קטנות (a-v, 0-9) - הפורמט ש-Google מקבלת."""
+    raw = f"{card['phone']}|{start.astimezone(IL).isoformat()}".encode()
+    return base64.b32hexencode(hashlib.sha1(raw).digest()).decode().lower().rstrip("=")
+
+
+def _status(e):
+    return getattr(getattr(e, "resp", None), "status", None)
+
+
+def _existing(svc, eid):
+    """האירוע עם המזהה הזה, או None אם אין (404). כל שגיאה אחרת - חריגה."""
+    try:
+        return svc.events().get(calendarId=CAL, eventId=eid).execute()
+    except Exception as e:
+        if _status(e) == 404:
+            return None
+        raise
+
+
+def _booked(ev):
+    return "ok", {"id": ev.get("id", ""), "link": ev.get("htmlLink", "")}
+
+
 def book(st, start, card, product_name, svc=None):
-    """קובע את הפגישה. מחזיר (מצב, פרטים): ok · taken (נתפס בינתיים) · invalid · error."""
+    """קובע את הפגישה. מחזיר (מצב, פרטים): ok · taken (נתפס בינתיים) · invalid · error.
+
+    אידמפוטנטי: פגישה שכבר נקבעה לאותו ליד ולאותו מועד מחזירה ok עם האירוע הקיים,
+    ולא נוצר אירוע שני."""
     start = start.astimezone(IL)
     # רשת ביטחון: רק בתוך השעות שבקובץ המוצר, גם אם המנוע החזיר מועד אחר
     if not in_window(st, start):
         return "invalid", f"מחוץ לשעות הפגישות: {start:%d/%m %H:%M}"
     end = start + timedelta(minutes=st["minutes"])
+    eid = event_id(card, start)
     try:
         svc = svc or _svc()
+        old = _existing(svc, eid)
+        if old and old.get("status") != "cancelled":
+            return _booked(old)
         if busy(svc, start, end):
             return "taken", ""
-        ev = svc.events().insert(calendarId=CAL,
-                                 body=event_body(st, start, card, product_name)).execute()
-        return "ok", {"id": ev.get("id", ""), "link": ev.get("htmlLink", "")}
+        body = dict(event_body(st, start, card, product_name), id=eid)
+        if old:
+            # אירוע שבוטל משאיר את המזהה תפוס - מחיים אותו במקום insert
+            ev = svc.events().update(calendarId=CAL, eventId=eid,
+                                     body=dict(body, status="confirmed")).execute()
+            return _booked(ev)
+        try:
+            ev = svc.events().insert(calendarId=CAL, body=body).execute()
+        except Exception as e:
+            # 409: מופע אחר הכניס את אותו אירוע בדיוק רגע לפנינו
+            if _status(e) != 409:
+                raise
+            ev = _existing(svc, eid) or {"id": eid}
+        return _booked(ev)
     except Exception as e:
         return "error", f"{type(e).__name__}: {e}"
 

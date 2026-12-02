@@ -267,6 +267,9 @@ def book_meeting(card, prod, when, offered, reply, dry):
                            "booked_at": cards.now()}
         card["stage"] = "meeting_set"
         log(f"📅 פגישה נקבעה ← {card['phone']}: {slot['label']}")
+        # נשמר מיד, לא רק אחרי שליחת הוואטסאפ: קריסה או deploy באמצע לא יטפלו שוב באותה
+        # הודעה, והכרטיס כבר יודע שיש פגישה. (handled_ids כבר מעודכן - handle, למעלה)
+        cards.save(card)
         return reply
 
     card["stage"] = "talking"

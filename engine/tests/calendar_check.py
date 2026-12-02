@@ -7,6 +7,7 @@
 """
 import importlib.util
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -121,11 +122,18 @@ class _Call:
         return self.fn()
 
 
+class _HttpErr(Exception):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.resp = type("R", (), {"status": status})()
+
+
 class FakeSvc:
-    """freebusy ו-events.insert, בזיכרון."""
+    """freebusy, events.get/insert/update, בזיכרון. insert על מזהה קיים ← 409 כמו Google."""
 
     def __init__(self, busy=(), fail=False):
         self.busy_list, self.fail, self.inserted = list(busy), fail, []
+        self.store, self.updated = {}, []
 
     def freebusy(self):
         return self
@@ -140,18 +148,72 @@ class FakeSvc:
     def events(self):
         return self
 
+    def get(self, calendarId, eventId):
+        def go():
+            if eventId not in self.store:
+                raise _HttpErr(404)
+            return self.store[eventId]
+        return _Call(go)
+
     def insert(self, calendarId, body):
         def go():
             if self.fail:
                 raise RuntimeError("503 בדיקה")
+            if body["id"] in self.store:
+                raise _HttpErr(409)
             self.inserted.append(body)
-            return {"id": "ev1", "htmlLink": "https://calendar/ev1"}
+            self.store[body["id"]] = {"id": body["id"], "htmlLink": f"https://calendar/{body['id']}",
+                                      "status": "confirmed"}
+            return self.store[body["id"]]
+        return _Call(go)
+
+    def update(self, calendarId, eventId, body):
+        def go():
+            self.updated.append(body)
+            self.store[eventId] = {"id": eventId, "htmlLink": f"https://calendar/{eventId}",
+                                   "status": body["status"]}
+            return self.store[eventId]
         return _Call(go)
 
 
 svc = FakeSvc()
 status, info = cm.book(ST, at(SUN, 12), card, "x", svc=svc)
-check("פנוי ← נכנס ליומן", status == "ok" and info["id"] == "ev1" and len(svc.inserted) == 1)
+check("פנוי ← נכנס ליומן", status == "ok" and info["id"] == cm.event_id(card, at(SUN, 12))
+      and len(svc.inserted) == 1)
+check("מזהה האירוע: base32hex של Google (a-v, 0-9), יציב לאותו ליד ומועד, שונה למועד אחר",
+      re.fullmatch(r"[a-v0-9]{32}", info["id"]) and info["id"] == cm.event_id(card, at(SUN, 12))
+      and info["id"] != cm.event_id(card, at(SUN, 13)))
+# אותה קביעה פעמיים (שני מופעים, או הודעה שטופלה שוב) ← אירוע אחד
+svc.busy_list = [(at(SUN, 12), at(SUN, 13))]   # האירוע הראשון כבר תופס את השעה
+status2, info2 = cm.book(ST, at(SUN, 12), card, "x", svc=svc)
+check("קביעה חוזרת לאותו ליד ומועד ← ok עם האירוע הקיים, בלי אירוע שני ובלי 'taken'",
+      status2 == "ok" and info2["id"] == info["id"] and len(svc.inserted) == 1)
+# מירוץ: האירוע נכנס בין ה-get ל-insert ← 409 מטופל כהצלחה
+race = FakeSvc()
+_orig_get = race.get
+race.store[cm.event_id(card, at(SUN, 12))] = {"id": cm.event_id(card, at(SUN, 12)),
+                                               "status": "confirmed"}
+_get_calls = [0]
+
+
+def _racy_get(calendarId, eventId):
+    _get_calls[0] += 1
+    if _get_calls[0] == 1:    # בבדיקה הראשונה עוד אין אירוע
+        return _Call(lambda: (_ for _ in ()).throw(_HttpErr(404)))
+    return _orig_get(calendarId, eventId)
+
+
+race.get = _racy_get
+st_race, info_race = cm.book(ST, at(SUN, 12), card, "x", svc=race)
+check("מופע אחר הקדים בין הבדיקה ל-insert (409) ← ok, בלי אירוע כפול",
+      st_race == "ok" and info_race["id"] == cm.event_id(card, at(SUN, 12)) and not race.inserted)
+# אירוע שבוטל משאיר את המזהה תפוס ← מחיים אותו
+canc = FakeSvc()
+canc.store[cm.event_id(card, at(SUN, 12))] = {"id": cm.event_id(card, at(SUN, 12)),
+                                               "status": "cancelled"}
+check("אירוע שבוטל באותו מזהה ← מחיים (update), לא נכשל ב-409",
+      cm.book(ST, at(SUN, 12), card, "x", svc=canc)[0] == "ok" and len(canc.updated) == 1
+      and canc.updated[0]["status"] == "confirmed")
 svc = FakeSvc(busy=[(at(SUN, 12, 30), at(SUN, 13))])
 check("הסוכן השני תפס את השעה בינתיים ← taken, ולא נכנס",
       cm.book(ST, at(SUN, 12), card, "x", svc=svc)[0] == "taken" and not svc.inserted)
@@ -362,6 +424,25 @@ check("יבש: לא קובעים ביומן", len(BOOKED) == n)
 text, _ = notify.summary_message(P, run.allowed, datetime.now(IL) - timedelta(days=1),
                                  datetime.now(IL) + timedelta(minutes=1))
 check("בסיכום היומי: הפגישה שנקבעה", "פגישות שנקבעו: 1" in text and SLOTS[0]["label"] in text)
+
+# ---- קריסה אחרי הקביעה ולפני שליחת הוואטסאפ (הליד F, שעוד אין לו פגישה) ----
+RESULT[0] = ("ok", {"id": "ev7", "link": "https://calendar/ev7"})
+NEXT.append({"reply": "קבעתי", "book_slot": FIRST})
+_send = run.whapi.send_text
+
+
+def _boom(to, body):
+    raise RuntimeError("קריסה באמצע השליחה")
+
+
+run.whapi.send_text = _boom
+try:
+    run.handle(msg(F, "ראשון ב-12", 90), P, dry=False)
+except RuntimeError:
+    pass
+run.whapi.send_text = _send
+check("קריסה אחרי הקביעה ולפני השליחה ← הכרטיס כבר שמור עם הפגישה, והודעה לא תטופל שוב",
+      cards.get(F).get("meeting", {}).get("event_id") == "ev7")
 
 shutil.rmtree(TMP, ignore_errors=True)
 failed = [n for n, ok in RESULTS if not ok]
